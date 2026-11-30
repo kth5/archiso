@@ -9,12 +9,17 @@ PROFILE_DIR=$(DESTDIR)$(PREFIX)/share/archiso
 
 DOC_FILES=$(wildcard docs/*) $(wildcard *.rst)
 SCRIPT_FILES=$(wildcard archiso/*) $(wildcard scripts/*.sh) $(wildcard .gitlab/ci/*.sh) \
+             $(wildcard tests/*.sh) \
              $(wildcard configs/*/profiledef.sh) $(wildcard configs/*/airootfs/usr/local/bin/*)
 VERSION?=$(shell git describe --long --abbrev=7 | sed 's/^v//;s/\([^-]*-g\)/r\1/;s/-/./g;s/\.r0\.g.*//')
 
 all:
 
 check: shellcheck
+
+badge:
+	python3 scripts/mkbadge.py configs/logo/archpower-badge.svg configs/releng-ppc/bootinfo.txt "configs/releng-ppc64/bootinfo.txt=ArchPOWER Live/Rescue CD (64-bit)" "configs/releng-ppc64le/bootinfo.txt=ArchPOWER Live/Rescue CD (ppc64le)" \
+		configs/releng-ppc/ofboot.b "configs/releng-ppc64/ofboot.b=ArchPOWER Live/Rescue CD (64-bit)"
 
 shellcheck:
 	shellcheck -s bash $(SCRIPT_FILES)
@@ -37,4 +42,4 @@ install-man:
 	install -d -m 755 $(MAN_DIR)/man1
 	rst2man man/mkarchiso.1.rst $(MAN_DIR)/man1/mkarchiso.1
 
-.PHONY: check install install-doc install-man install-profiles install-scripts shellcheck
+.PHONY: badge check install install-doc install-man install-profiles install-scripts shellcheck

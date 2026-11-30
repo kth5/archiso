@@ -44,17 +44,8 @@ airootfs_image_tool_options=()
 bootstrap_tarball_compression=""
 cert_list=()
 declare -A file_permissions=()
-efibootimg=""
-efiboot_files=()
-# adapted from GRUB_EARLY_INITRD_LINUX_STOCK in https://git.savannah.gnu.org/cgit/grub.git/tree/util/grub-mkconfig.in
-readonly ucodes=('intel-uc.img' 'intel-ucode.img' 'amd-uc.img' 'amd-ucode.img' 'early_ucode.cpio' 'microcode.cpio')
-declare -i need_external_ucodes=0
-readonly -A uefi_arch=(
-    ['x86_64']='x64'
-    ['aarch64']='AA64'
-    ['riscv64']='RISCV64'
-    ['loongarch64']='LOONGARCH64'
-)
+# GRUB's IEEE 1275 (Open Firmware) platform files on the build host, used for IBM SMS and PowerMac booting
+grub_ieee1275_dir="/usr/lib/grub/powerpc-ieee1275"
 
 
 # Show an INFO message
@@ -100,7 +91,7 @@ usage: ${app_name} [options] <profile_dir>
                       Default: '${iso_label}'
      -P <publisher>   Set the ISO publisher
                       Default: '${iso_publisher}'
-     -c [cert ..]     Provide certificates for codesigning of netboot artifacts as
+     -c [cert ..]     Provide certificates for CMS signing of the root file system image as
                       well as the rootfs artifact.
                       Multiple files are provided as quoted, space delimited list.
                       The first file is considered as the signing certificate,
@@ -110,7 +101,7 @@ usage: ${app_name} [options] <profile_dir>
      -G <mbox>        Set the PGP signer (must include an email address)
                       Passed to gpg as the value for --sender
      -h               This message
-     -m [mode ..]     Build mode(s) to use (valid modes are: 'bootstrap', 'iso' and 'netboot').
+     -m [mode ..]     Build mode(s) to use (valid modes are: 'bootstrap' and 'iso').
                       Multiple build modes are provided as quoted, space delimited list.
      -o <out_dir>     Set the output directory
                       Default: '${out_dir}'
@@ -430,76 +421,75 @@ _make_bootmodes() {
 
 # Copy kernel and initramfs to ISO 9660
 _make_boot_on_iso9660() {
-    local ucode_image
     _msg_info "Preparing kernel and initramfs for the ISO 9660 file system..."
     install -d -m 0755 -- "${isofs_dir}/${install_dir}/boot/${arch}"
     install -m 0644 -- "${pacstrap_dir}/boot/initramfs-"*".img" "${isofs_dir}/${install_dir}/boot/${arch}/"
     install -m 0644 -- "${pacstrap_dir}/boot/vmlinuz-"* "${isofs_dir}/${install_dir}/boot/${arch}/"
+    # No boot menu uses the fallback images; leave them out to keep the ISO within CD size.
+    rm -f -- "${isofs_dir}/${install_dir}/boot/${arch}/initramfs-"*"-fallback.img"
 
-    if (( need_external_ucodes )); then
-        for ucode_image in "${ucodes[@]}"; do
-            if [[ -e "${pacstrap_dir}/boot/${ucode_image}" ]]; then
-                install -m 0644 -- "${pacstrap_dir}/boot/${ucode_image}" "${isofs_dir}/${install_dir}/boot/"
-                if [[ -e "${pacstrap_dir}/usr/share/licenses/${ucode_image%.*}/" ]]; then
-                    install -d -m 0755 -- "${isofs_dir}/${install_dir}/boot/licenses/${ucode_image%.*}/"
-                    install -m 0644 -- "${pacstrap_dir}/usr/share/licenses/${ucode_image%.*}/"* \
-                        "${isofs_dir}/${install_dir}/boot/licenses/${ucode_image%.*}/"
-                fi
-            fi
-        done
-    fi
     _msg_info "Done!"
 }
 
-# Prepare syslinux for booting from MBR (isohybrid) and El-Torito booting
-_make_bootmode_bios.syslinux() {
-    _msg_info "Setting up SYSLINUX for BIOS booting..."
-    install -d -m 0755 -- "${isofs_dir}/boot/syslinux"
-    for _cfg in "${profile}/syslinux/"*.cfg; do
-        sed "s|%ARCHISO_LABEL%|${iso_label}|g;
-             s|%ARCHISO_UUID%|${iso_uuid}|g;
-             s|%INSTALL_DIR%|${install_dir}|g;
-             s|%ARCH%|${arch}|g" \
-            "${_cfg}" >"${isofs_dir}/boot/syslinux/${_cfg##*/}"
+# Build GRUB for IEEE 1275 (Open Firmware) and install the profile's CHRP boot scripts, which boot
+# /boot/grub/powerpc.elf, where firmware looks for them:
+#  - IBM SMS/CHRP firmware reads /ppc/bootinfo.txt from ISO 9660: the profile's bootinfo.txt.
+#  - NewWorld PowerMac firmware opens the blessed HFS+ folder /System/Library/CoreServices and runs its 'tbxi'
+#    file BootX: the profile's ofboot.b (Apple format, as on Debian's CDs), or its bootinfo.txt if it has none.
+#    The boot picker (Option at startup) shows the script's description and badge.
+# Petitboot (OpenPOWER) only reads /boot/grub/grub.cfg and needs none of this.
+# The HFS+ types and the blessed folder are set in _add_xorrisofs_options_openpower.grub.
+_make_grub_ieee1275() {
+    local grub_dir="${isofs_dir}/boot/grub"
+    local platform_dir="${isofs_dir}/boot/grub/powerpc-ieee1275"
+    local core_services="${isofs_dir}/System/Library/CoreServices"
+    local load_cfg="${work_dir}/grub-ieee1275-load.cfg"
+    local label_text="${iso_application} ${iso_version}"
+    local file partmap
+
+    _msg_info "Setting up GRUB for IEEE 1275 (IBM SMS and PowerMac Open Firmware)..."
+    install -d -m 0755 -- "${platform_dir}" "${core_services}" "${isofs_dir}/ppc/chrp"
+
+    # Compress modules and module lists like grub-mkrescue --compress=xz. The core image includes xzio and gcry_crc
+    # so GRUB can read them.
+    for file in "${grub_ieee1275_dir}/"*.mod "${grub_ieee1275_dir}/"{moddep,command,fs,partmap,parttool,video,crypto,terminal}.lst \
+                "${grub_ieee1275_dir}/modinfo.sh"; do
+        [[ -e "${file}" ]] || continue
+        xz --lzma2=dict=128KiB --check=none --stdout -- "${file}" >"${platform_dir}/${file##*/}"
     done
-    if [[ -e "${profile}/syslinux/splash.png" ]]; then
-        install -m 0644 -- "${profile}/syslinux/splash.png" "${isofs_dir}/boot/syslinux/"
+
+    # The embedded configuration loads the partition map modules; the boot device '()' is the CD itself.
+    : >"${load_cfg}"
+    if [[ -e "${grub_ieee1275_dir}/partmap.lst" ]]; then
+        while IFS= read -r partmap || [[ -n "${partmap}" ]]; do
+            partmap="${partmap%$'\r'}"
+            [[ -z "${partmap}" ]] || printf 'insmod %s\n' "${partmap}" >>"${load_cfg}"
+        done <"${grub_ieee1275_dir}/partmap.lst"
     fi
-    install -m 0644 -- "${pacstrap_dir}/usr/lib/syslinux/bios/"*.c32 "${isofs_dir}/boot/syslinux/"
-    install -m 0644 -- "${pacstrap_dir}/usr/lib/syslinux/bios/lpxelinux.0" "${isofs_dir}/boot/syslinux/"
-    install -m 0644 -- "${pacstrap_dir}/usr/lib/syslinux/bios/memdisk" "${isofs_dir}/boot/syslinux/"
+    grub-mkimage --directory "${grub_ieee1275_dir}" --prefix '()/boot/grub' --format powerpc-ieee1275 \
+        --config "${load_cfg}" --output "${platform_dir}/core.elf" \
+        part_apple iso9660 xzio gcry_crc
+    rm -f -- "${load_cfg}"
 
-    if [[ -e "${isofs_dir}/boot/syslinux/hdt.c32" ]]; then
-        install -d -m 0755 -- "${isofs_dir}/boot/syslinux/hdt"
-        if [[ -e "${pacstrap_dir}/usr/share/hwdata/pci.ids" ]]; then
-            gzip -cn9 "${pacstrap_dir}/usr/share/hwdata/pci.ids" > \
-                "${isofs_dir}/boot/syslinux/hdt/pciids.gz"
-        fi
-        find "${pacstrap_dir}/usr/lib/modules" -name 'modules.alias' -print -exec gzip -cn9 '{}' ';' -quit > \
-            "${isofs_dir}/boot/syslinux/hdt/modalias.gz"
+    install -m 0644 -- "${platform_dir}/core.elf" "${grub_dir}/powerpc.elf"
+    install -m 0644 -- "${profile}/bootinfo.txt" "${isofs_dir}/ppc/bootinfo.txt"
+    install -m 0644 -- "$(_bootx_source)" "${core_services}/BootX"
+    : >"${isofs_dir}/mach_kernel"
+    printf '<plist version="1.0">\n<dict>\n        <key>ProductBuildVersion</key>\n        <string></string>\n        <key>ProductName</key>\n        <string>%s</string>\n        <key>ProductVersion</key>\n        <string>%s</string>\n</dict>\n</plist>\n' \
+        "${iso_application}" "${iso_version}" >"${core_services}/SystemVersion.plist"
+    # The volume label image is optional: firmware falls back to the volume name without it.
+    if command -v grub-render-label &>/dev/null \
+        && grub-render-label --bgcolor white --color black --text "${label_text}" \
+            --output "${core_services}/.disk_label" &>/dev/null; then
+        printf '%s\n' "${label_text}" >"${core_services}/.disk_label.contentDetails"
+    else
+        rm -f -- "${core_services}/.disk_label"
+        _msg_warning "Could not render the HFS+ volume label with grub-render-label. The ISO will boot without it."
     fi
 
-    # Add other aditional/extra files to ${install_dir}/boot/
-    if [[ -e "${pacstrap_dir}/boot/memtest86+/memtest.bin" ]]; then
-        install -d -m 0755 -- "${isofs_dir}/boot/memtest86+/"
-        # rename for PXE: https://wiki.archlinux.org/title/Syslinux#Using_memtest
-        install -m 0644 -- "${pacstrap_dir}/boot/memtest86+/memtest.bin" "${isofs_dir}/boot/memtest86+/memtest"
-        install -m 0644 -- "${pacstrap_dir}/usr/share/licenses/spdx/GPL-2.0-only.txt" "${isofs_dir}/boot/memtest86+/LICENSE"
-    fi
+    _msg_info "Done! GRUB set up for IEEE 1275 booting successfully."
+}
 
-    install -d -m 0755 -- "${isofs_dir}/boot/syslinux"
-    install -m 0644 -- "${pacstrap_dir}/usr/lib/syslinux/bios/isolinux.bin" "${isofs_dir}/boot/syslinux/"
-    install -m 0644 -- "${pacstrap_dir}/usr/lib/syslinux/bios/isohdpfx.bin" "${isofs_dir}/boot/syslinux/"
-
-    _msg_info "Done! SYSLINUX set up for BIOS booting successfully."
-}
-# Deprecated boot modes
-_make_bootmode_bios.syslinux.eltorito() {
-    return 1
-}
-_make_bootmode_bios.syslinux.mbr() {
-    return 1
-}
 
 # Prepare grub.cfg for OpenPOWER booting/petitboot
 _make_bootmode_openpower.grub() {
@@ -510,173 +500,46 @@ _make_bootmode_openpower.grub() {
 
     # we need our kernels on the ISO as well
     _make_boot_on_iso9660
+    # GRUB for IBM SMS and PowerMac Open Firmware, which use the same grub.cfg
+    _run_once _make_grub_ieee1275
 
     _msg_info "Done! Grub set up for OpenPOWER booting successfully."
 }
 
-_make_bootmode_ps3_xenon.kboot() {
-    _msg_info "Setting kboot for PlayStation 3 / Xbox 360 booting..."
-    install -d -m 0755 -- "${isofs_dir}/etc/"
-    install -m 0644 -- "${profile}/kboot/kboot.conf" "${isofs_dir}/etc/"
-    sed "s@archisolabel=ARCH_[[:digit:]]\{6\}@archisolabel=${iso_label}@g" -i ${isofs_dir}/etc/kboot.conf
-    cp "${isofs_dir}/etc/kboot.conf" "${isofs_dir}/kboot.conf"
-
-    # we need our kernels on the ISO as well
-    _make_boot_on_iso9660
-
-    _msg_info "Done! kboot set up for PlayStation 3 / Xbox 360 booting successfully."
+# HFS+ hybrid with an Apple Partition Map, so Open Firmware on PowerMacs can read the CD.
+# Shared by pmac.yaboot and openpower.grub; adds the options only once.
+_add_xorrisofs_options_hfsplus() {
+    [[ " ${xorrisofs_options[*]} " != *' -hfsplus '* ]] || return 0
+    xorrisofs_options+=('-hfsplus' '-apm-block-size' '2048')
 }
 
+_add_xorrisofs_options_openpower.grub() {
+    _add_xorrisofs_options_hfsplus
+    if [[ -e "${isofs_dir}/System/Library/CoreServices/.disk_label" ]]; then
+        xorrisofs_options+=('-hfsplus-file-creator-type' 'chrp' 'tbxj' '/System/Library/CoreServices/.disk_label')
+    fi
+    xorrisofs_options+=(
+        # Open Firmware boots the 'tbxi' file in the blessed folder
+        '-hfsplus-file-creator-type' 'chrp' 'tbxi' '/System/Library/CoreServices/BootX'
+        '-hfs-bless-by' 'p' '/System/Library/CoreServices'
+        '-sysid' 'PPC'
+    )
+}
+
+_add_xorrisofs_options_pmac.yaboot() {
+    _add_xorrisofs_options_hfsplus
+}
+
+# yaboot is not started by firmware on its own; run 'boot cd:,\boot\yaboot' at the Open Firmware prompt.
 _make_bootmode_pmac.yaboot() {
     _msg_info "Setting up Yaboot for Power Macintosh booting..."
     install -d -m 0755 -- "${isofs_dir}/boot/"
-    for file in yaboot yaboot.conf yaboot.chrp; do
+    for file in yaboot yaboot.conf; do
       install -m 755 -- "${profile}/yaboot/boot/${file}" "${isofs_dir}/boot/"
     done
     sed "s@archisolabel=ARCH_[[:digit:]]\{6\}@archisolabel=${iso_label}@g" -i ${isofs_dir}/boot/yaboot.conf
 
     _msg_info "Done! Yaboot set up for Power Macintosh booting successfully."
-}
-
-# Copy kernel and initramfs to FAT image
-_make_boot_on_fat() {
-    local ucode_image all_ucode_images=()
-    _msg_info "Preparing kernel and initramfs for the FAT file system..."
-    mmd -i "${efibootimg}" \
-        "::/${install_dir}" "::/${install_dir}/boot" "::/${install_dir}/boot/${arch}"
-    mcopy -i "${efibootimg}" "${pacstrap_dir}/boot/vmlinuz-"* \
-        "${pacstrap_dir}/boot/initramfs-"*".img" "::/${install_dir}/boot/${arch}/"
-    if (( need_external_ucodes )); then
-        for ucode_image in "${ucodes[@]}"; do
-            if [[ -e "${pacstrap_dir}/boot/${ucode_image}" ]]; then
-                all_ucode_images+=("${pacstrap_dir}/boot/${ucode_image}")
-            fi
-        done
-        if (( ${#all_ucode_images[@]} )); then
-            mcopy -i "${efibootimg}" "${all_ucode_images[@]}" "::/${install_dir}/boot/"
-        fi
-    fi
-    _msg_info "Done!"
-}
-
-# Create a FAT image (efiboot.img) which will serve as the EFI system partition
-_make_efibootimg() {
-    local -i imgsize_kib=0
-    local mkfs_fat_opts=(-C -n ARCHISO_EFI)
-
-    # Calculate the file size in bytes, convert to KiB and round up to the next full MiB with an additional 8 MiB for
-    # reserved sectors, file and directory entries and to allow adding custom files when repacking the ISO.
-    imgsize_kib="$(du -bcs -- "${efiboot_files[@]}" 2>/dev/null \
-        | awk 'function ceil(x){return int(x)+(x>int(x))}
-              function byte_to_kib(x){return x/1024}
-              function mib_to_kib(x){return x*1024}
-              END {print mib_to_kib(ceil((byte_to_kib($1)+8192)/1024))}'
-    )"
-
-    # Use FAT32 as early as possible. mkfs.fat selects FAT32 if the size ≥ 512 MiB, but a FAT32 file system can already
-    # be created at 36 MiB size (assuming 512 byte logical sector size).
-    if (( imgsize_kib >= 36864 )); then
-        mkfs_fat_opts+=(-F 32)
-    fi
-
-    # The FAT image must be created with mkfs.fat not mformat, as some systems have issues with mformat made images:
-    # https://lists.gnu.org/archive/html/grub-devel/2019-04/msg00099.html
-    rm -f -- "${efibootimg}"
-    _msg_info "Creating FAT image of size: $(( imgsize_kib / 1024 )) MiB..."
-    if [[ "${quiet}" == "y" ]]; then
-        # mkfs.fat does not have a -q/--quiet option, so redirect stdout to /dev/null instead
-        # https://github.com/dosfstools/dosfstools/issues/103
-        mkfs.fat "${mkfs_fat_opts[@]}" "${efibootimg}" "${imgsize_kib}" >/dev/null
-    else
-        mkfs.fat "${mkfs_fat_opts[@]}" "${efibootimg}" "${imgsize_kib}"
-    fi
-
-    # Create the default/fallback boot path in which a boot loaders will be placed later.
-    mmd -i "${efibootimg}" ::/EFI ::/EFI/BOOT
-}
-
-# Check if initramfs files contain microcode update files
-_check_if_initramfs_has_ucode() {
-    local initrd
-
-    for initrd in $(compgen -G "${pacstrap_dir}"'/boot/initramfs-*.img'); do
-        if ! bsdtar -tf "$initrd" 'early_cpio' 'kernel/x86/microcode/*.bin' &>/dev/null; then
-            need_external_ucodes=1
-            _msg_info "Initramfs file does not contain microcode update files. External microcode initramfs images will be copied."
-            return
-        fi
-    done
-}
-
-# Prepare GRUB configuration files
-_make_common_bootmode_grub_cfg() {
-    local _cfg
-
-    install -d -- "${work_dir}/grub"
-
-    # Fill GRUB configuration files
-    for _cfg in "${profile}/grub/"*'.cfg'; do
-        sed "s|%ARCHISO_LABEL%|${iso_label}|g;
-             s|%ARCHISO_UUID%|${iso_uuid}|g;
-             s|%INSTALL_DIR%|${install_dir}|g;
-             s|%ARCH%|${arch}|g;
-             s|%ARCHISO_SEARCH_FILENAME%|${search_filename}|g" \
-            "${_cfg}" >"${work_dir}/grub/${_cfg##*/}"
-    done
-
-    # Prepare grub.cfg that will be embedded inside the GRUB binaries
-    IFS='' read -r -d '' grubembedcfg <<'EOF' || true
-if ! [ -d "$cmdpath" ]; then
-    # On some firmware, GRUB has a wrong cmdpath when booted from an optical disc. During El Torito boot, GRUB is
-    # launched from a case-insensitive FAT-formatted EFI system partition, but it seemingly cannot access that partition
-    # and sets cmdpath to the whole cd# device which has case-sensitive ISO 9660 + Rock Ridge + Joliet file systems.
-    # See https://gitlab.archlinux.org/archlinux/archiso/-/issues/183 and https://savannah.gnu.org/bugs/?62886
-    if regexp --set=1:archiso_bootdevice '^\(([^)]+)\)\/?[Ee][Ff][Ii]\/[Bb][Oo][Oo][Tt]\/?$' "${cmdpath}"; then
-        set cmdpath="(${archiso_bootdevice})/EFI/BOOT"
-        set ARCHISO_HINT="${archiso_bootdevice}"
-    fi
-fi
-
-# Prepare a hint for the search command using the device in cmdpath
-if [ -z "${ARCHISO_HINT}" ]; then
-    regexp --set=1:ARCHISO_HINT '^\(([^)]+)\)' "${cmdpath}"
-fi
-
-# Search for the ISO volume
-if search --no-floppy --set=archiso_device --file '%ARCHISO_SEARCH_FILENAME%' --hint "${ARCHISO_HINT}"; then
-    set ARCHISO_HINT="${archiso_device}"
-    if probe --set ARCHISO_UUID --fs-uuid "${ARCHISO_HINT}"; then
-        export ARCHISO_UUID
-    fi
-else
-    echo "Could not find a volume with a '%ARCHISO_SEARCH_FILENAME%' file on it!"
-fi
-
-# Load grub.cfg
-if [ "${ARCHISO_HINT}" == 'memdisk' -o -z "${ARCHISO_HINT}" ]; then
-    echo 'Could not find the ISO volume!'
-elif [ -e "(${ARCHISO_HINT})/boot/grub/grub.cfg" ]; then
-    export ARCHISO_HINT
-    set root="${ARCHISO_HINT}"
-    configfile "(${ARCHISO_HINT})/boot/grub/grub.cfg"
-else
-    echo "File '(${ARCHISO_HINT})/boot/grub/grub.cfg' not found!"
-fi
-EOF
-    grubembedcfg="${grubembedcfg//'%ARCHISO_SEARCH_FILENAME%'/"${search_filename}"}"
-    printf '%s\n' "$grubembedcfg" >"${work_dir}/grub-embed.cfg"
-
-    # Write grubenv
-    printf '%.1024s' \
-        "$(printf '# GRUB Environment Block\nNAME=%s\nVERSION=%s\nARCHISO_LABEL=%s\nINSTALL_DIR=%s\nARCH=%s\nARCHISO_SEARCH_FILENAME=%s\n%s' \
-            "${iso_name}" \
-            "${iso_version}" \
-            "${iso_label}" \
-            "${install_dir}" \
-            "${arch}" \
-            "${search_filename}" \
-            "$(printf '%0.1s' "#"{1..1024})")" \
-        >"${work_dir}/grub/grubenv"
 }
 
 # Create GRUB specific configuration files when GRUB is not used as a boot loader
@@ -706,435 +569,101 @@ _make_common_grubenv_and_loopbackcfg() {
     fi
 }
 
-# Prepare GRUB
-_make_bootmode_uefi.grub() {
-    local grub_target grubmodules=() files_to_copy=()
-
-    _msg_info "Setting up GRUB for UEFI booting..."
-
-    # Get GRUB-specific architecture name
-    case "$arch" in
-        'aarch64') grub_target='arm64-efi' ;;
-        *) grub_target="${arch}-efi" ;;
-    esac
-
-    # Prepare configuration files
-    _run_once _make_common_bootmode_grub_cfg
-
-    # Create EFI binary
-    # Module list from https://bugs.archlinux.org/task/71382#comment202911
-    grubmodules=(all_video at_keyboard boot btrfs cat chain configfile echo efifwsetup efinet exfat ext2 f2fs fat font \
-                 gfxmenu gfxterm gzio halt hfsplus iso9660 jpeg keylayouts linux loadenv loopback lsefi lsefimmap \
-                 minicmd normal ntfs ntfscomp part_apple part_gpt part_msdos png read reboot regexp search \
-                 search_fs_file search_fs_uuid search_label serial sleep tpm udf usb usbserial_common usbserial_ftdi \
-                 usbserial_pl2303 usbserial_usbdebug video xfs zstd)
-    grub-mkstandalone -O "$grub_target" \
-        --modules="${grubmodules[*]}" \
-        --locales="en@quot" \
-        --themes="" \
-        --sbat=/usr/share/grub/sbat.csv \
-        --disable-shim-lock \
-        -o "${work_dir}/BOOT${uefi_arch[$arch]}.EFI" "boot/grub/grub.cfg=${work_dir}/grub-embed.cfg"
-    # Add GRUB to the list of files used to calculate the required FAT image size.
-    efiboot_files+=("${work_dir}/BOOT${uefi_arch[$arch]}.EFI"
-                    "${pacstrap_dir}/usr/share/edk2-shell/${uefi_arch[$arch],,}/Shell_Full.efi")
-
-    # Create IA32 EFI binary for mixed-mode booting on x86_64 systems with IA32 UEFI
-    if [[ "$arch" == 'x86_64' ]]; then
-        grub-mkstandalone -O i386-efi \
-            --modules="${grubmodules[*]}" \
-            --locales="en@quot" \
-            --themes="" \
-            --sbat=/usr/share/grub/sbat.csv \
-            --disable-shim-lock \
-            -o "${work_dir}/BOOTIA32.EFI" "boot/grub/grub.cfg=${work_dir}/grub-embed.cfg"
-        efiboot_files+=("${work_dir}/BOOTIA32.EFI"
-                        "${pacstrap_dir}/usr/share/edk2-shell/ia32/Shell_Full.efi")
-    fi
-
-    # Create a FAT image for the EFI system partition
-    _make_efibootimg
-
-    # Additionally set up GRUB in ISO 9660. This allows creating a medium for the live environment by using
-    # manual partitioning and simply copying the ISO 9660 file system contents.
-    # This is not related to El Torito booting and no firmware uses these files.
-    install -d -m 0755 -- "${isofs_dir}/EFI/BOOT"
-
-    # Copy GRUB EFI binary to the default/fallback boot path
-    mcopy -i "${efibootimg}" "${work_dir}/BOOT${uefi_arch[$arch]}.EFI" "::/EFI/BOOT/BOOT${uefi_arch[$arch]}.EFI"
-    install -m 0644 -- "${work_dir}/BOOT${uefi_arch[$arch]}.EFI" "${isofs_dir}/EFI/BOOT/BOOT${uefi_arch[$arch]}.EFI"
-    # Set up mixed mode booting for x86_64 systems with IA32 UEFI
-    if [[ "$arch" == 'x86_64' ]]; then
-        mcopy -i "${efibootimg}" "${work_dir}/BOOTIA32.EFI" ::/EFI/BOOT/BOOTIA32.EFI
-        install -m 0644 -- "${work_dir}/BOOTIA32.EFI" "${isofs_dir}/EFI/BOOT/BOOTIA32.EFI"
-    fi
-
-    # Copy GRUB files
-    files_to_copy+=("${work_dir}/grub/"*)
-    if compgen -G "${profile}/grub/!(*.cfg)" &>/dev/null; then
-        files_to_copy+=("${profile}/grub/"!(*.cfg))
-    fi
-    install -d -m 0755 -- "${isofs_dir}/boot/grub"
-    cp -r --remove-destination -- "${files_to_copy[@]}" "${isofs_dir}/boot/grub/"
-
-    # edk2-shell based UEFI shell
-    if [[ -e "${pacstrap_dir}/usr/share/edk2-shell/${uefi_arch[$arch],,}/Shell_Full.efi" ]]; then
-        mcopy -i "${efibootimg}" \
-            "${pacstrap_dir}/usr/share/edk2-shell/${uefi_arch[$arch],,}/Shell_Full.efi" "::/shell${uefi_arch[$arch],,}.efi"
-        install -m 0644 -- "${pacstrap_dir}/usr/share/edk2-shell/${uefi_arch[$arch],,}/Shell_Full.efi" \
-            "${isofs_dir}/shell${uefi_arch[$arch],,}.efi"
-    fi
-    if [[ "$arch" == 'x86_64' ]]; then
-        # UEFI shell for x86_64 systems with IA32 UEFI
-        if [[ -e "${pacstrap_dir}/usr/share/edk2-shell/ia32/Shell_Full.efi" ]]; then
-            mcopy -i "${efibootimg}" "${pacstrap_dir}/usr/share/edk2-shell/ia32/Shell_Full.efi" ::/shellia32.efi
-            install -m 0644 -- "${pacstrap_dir}/usr/share/edk2-shell/ia32/Shell_Full.efi" "${isofs_dir}/shellia32.efi"
-        fi
-
-        # Copy Memtest86+
-        # Only the x64 binary is built. See https://gitlab.archlinux.org/archlinux/packaging/packages/memtest86plus/-/merge_requests/2
-        if [[ -e "${pacstrap_dir}/boot/memtest86+/memtest.efi" ]]; then
-            install -d -m 0755 -- "${isofs_dir}/boot/memtest86+/"
-            install -m 0644 -- "${pacstrap_dir}/boot/memtest86+/memtest.efi" "${isofs_dir}/boot/memtest86+/memtest.efi"
-            install -m 0644 -- "${pacstrap_dir}/usr/share/licenses/spdx/GPL-2.0-only.txt" "${isofs_dir}/boot/memtest86+/LICENSE"
-        fi
-    fi
-
-    _msg_info "Done! GRUB set up for UEFI booting successfully."
-}
-# Deprecated boot modes
-_make_bootmode_uefi-ia32.grub.esp() {
-    return 1
-}
-_make_bootmode_uefi-ia32.grub.eltorito() {
-    return 1
-}
-_make_bootmode_uefi-x64.grub.esp() {
-    return 1
-}
-_make_bootmode_uefi-x64.grub.eltorito() {
-    return 1
-}
-
-# Copy UEFI-architecture-specific files
-_make_common_bootmode_uefi.systemd-boot_copy_files() {
-    local target_arch="$1"
-
-    # Copy systemd-boot EFI binary to the default/fallback boot path
-    mcopy -i "${efibootimg}" \
-        "${pacstrap_dir}/usr/lib/systemd/boot/efi/systemd-boot${target_arch,,}.efi" "::/EFI/BOOT/BOOT${target_arch}.EFI"
-    install -m 0644 -- "${pacstrap_dir}/usr/lib/systemd/boot/efi/systemd-boot${target_arch,,}.efi" \
-        "${isofs_dir}/EFI/BOOT/BOOT${target_arch}.EFI"
-
-    # edk2-shell based UEFI shell
-    # shell*.efi is picked up automatically when on /
-    if [[ -e "${pacstrap_dir}/usr/share/edk2-shell/${target_arch,,}/Shell_Full.efi" ]]; then
-        mcopy -i "${efibootimg}" \
-            "${pacstrap_dir}/usr/share/edk2-shell/x64/Shell_Full.efi" "::/shell${target_arch,,}.efi"
-        install -m 0644 -- "${pacstrap_dir}/usr/share/edk2-shell/${target_arch,,}/Shell_Full.efi" \
-            "${isofs_dir}/shell${target_arch,,}.efi"
-    fi
-
-    # Copy Memtest86+
-    # Only the x64 binary is built. See https://gitlab.archlinux.org/archlinux/packaging/packages/memtest86plus/-/merge_requests/2
-    if [[ "$target_arch" == 'x64' ]]; then
-        if [[ -e "${pacstrap_dir}/boot/memtest86+/memtest.efi" ]]; then
-            mmd -i "${efibootimg}" ::/boot ::/boot/memtest86+
-            mcopy -i "${efibootimg}" \
-                "${pacstrap_dir}/boot/memtest86+/memtest.efi" ::/boot/memtest86+/
-            mcopy -i "${efibootimg}" \
-                "${pacstrap_dir}/usr/share/licenses/spdx/GPL-2.0-only.txt" ::/boot/memtest86+/LICENSE
-            install -d -m 0755 -- "${isofs_dir}/boot/memtest86+/"
-            install -m 0644 -- "${pacstrap_dir}/boot/memtest86+/memtest.efi" "${isofs_dir}/boot/memtest86+/memtest.efi"
-            install -m 0644 -- "${pacstrap_dir}/usr/share/licenses/spdx/GPL-2.0-only.txt" "${isofs_dir}/boot/memtest86+/LICENSE"
-        fi
-    fi
-}
-
-# Prepare systemd-boot
-_make_bootmode_uefi.systemd-boot() {
-    local _conf _file _available_ucodes=() boot_entry_arch
-
-    _msg_info "Setting up systemd-boot for UEFI booting..."
-
-    # Prepare configuration files
-    install -d -m 0755 -- "${work_dir}/loader" "${work_dir}/loader/entries"
-    install -m 0644 -- "${profile}/efiboot/loader/loader.conf" "${work_dir}/loader"
-    for _conf in "${profile}/efiboot/loader/entries/"*".conf"; do
-        # Extract the UEFI architecture from the boot entry file
-        if boot_entry_arch="$(grep -Pao -- '^architecture\s+\K\w+' "${_conf}" 2>/dev/null)"; then
-            # Skip adding boot entry files for foreign UEFI architectures (unless when on x86_64 and adding IA32 boot entries)
-            if ! [[ "${boot_entry_arch^^}" == "${uefi_arch[$arch]^^}" || ( "$arch" == 'x86_64' && "${boot_entry_arch^^}" == 'IA32' ) ]]; then
-                continue
-            fi
-        fi
-
-        sed "s|%ARCHISO_LABEL%|${iso_label}|g;
-             s|%ARCHISO_UUID%|${iso_uuid}|g;
-             s|%INSTALL_DIR%|${install_dir}|g;
-             s|%ARCH%|${arch}|g" \
-            "${_conf}" >"${work_dir}/loader/entries/${_conf##*/}"
-    done
-
-    if (( need_external_ucodes )); then
-        for _file in "${ucodes[@]}"; do
-            if [[ -e "${pacstrap_dir}/boot/${_file}" ]]; then
-                _available_ucodes+=("${pacstrap_dir}/boot/${_file}")
-            fi
-        done
-    fi
-    # Calculate the required FAT image size in bytes
-    efiboot_files+=("${pacstrap_dir}/usr/lib/systemd/boot/efi/systemd-boot${uefi_arch[$arch],,}.efi"
-                    "${pacstrap_dir}/usr/share/edk2-shell/${uefi_arch[$arch],,}/Shell_Full.efi"
-                    "${work_dir}/loader/"
-                    "${pacstrap_dir}/boot/vmlinuz-"*
-                    "${pacstrap_dir}/boot/initramfs-"*".img"
-                    "${_available_ucodes[@]}")
-
-    # Files specific to x86_64: IA32 UEFI binaries for mixed mode booting, memtest86+
-    if [[ "$arch" == 'x86_64' ]]; then
-        efiboot_files+=("${pacstrap_dir}/usr/lib/systemd/boot/efi/systemd-bootia32.efi"
-                        "${pacstrap_dir}/usr/share/edk2-shell/ia32/Shell_Full.efi"
-                        "${pacstrap_dir}/boot/memtest86+/memtest.efi"
-                        "${pacstrap_dir}/usr/share/licenses/spdx/GPL-2.0-only.txt")
-    fi
-    # Create a FAT image for the EFI system partition
-    _make_efibootimg
-
-    # Additionally set up systemd-boot in ISO 9660. This allows creating a medium for the live environment by using
-    # manual partitioning and simply copying the ISO 9660 file system contents.
-    # This is not related to El Torito booting and no firmware uses these files.
-    install -d -m 0755 -- "${isofs_dir}/EFI/BOOT"
-
-    # Copy systemd-boot configuration files
-    mcopy -i "${efibootimg}" -s "${work_dir}/loader" ::/
-    cp -r --remove-destination -- "${work_dir}/loader" "${isofs_dir}/"
-
-    # Copy EFI binaries and related files
-    _make_common_bootmode_uefi.systemd-boot_copy_files "${uefi_arch[$arch]}"
-    # Set up mixed mode booting for x86_64 systems with IA32 UEFI
-    if [[ "$arch" == 'x86_64' ]]; then
-        _make_common_bootmode_uefi.systemd-boot_copy_files 'IA32'
-    fi
-
-    # Copy kernel and initramfs to FAT image.
-    # systemd-boot can only access files from the EFI system partition it was launched from.
-    _run_once _make_boot_on_fat
-
-    _msg_info "Done! systemd-boot set up for UEFI booting successfully."
-}
-# Deprecated boot modes
-_make_bootmode_uefi-x64.systemd-boot.eltorito() {
-    return 1
-}
-_make_bootmode_uefi-x64.systemd-boot.esp() {
-    return 1
-}
-_make_bootmode_uefi-ia32.systemd-boot.eltorito() {
-    return 1
-}
-_make_bootmode_uefi-ia32.systemd-boot.esp() {
-    return 1
-}
-
-_validate_requirements_bootmode_bios.syslinux() {
-    # Check if the architecture supports BIOS booting
-    if [[ "$arch" != @('x86_64'|'i686') ]]; then
-        (( validation_error=validation_error+1 ))
-        _msg_error "Validating '${bootmode}': BIOS boot modes are not supported on the '${arch}' architecture!" 0
-    fi
-
-    # Check if the syslinux package is in the package list
-    # shellcheck disable=SC2076
-    if [[ ! " ${pkg_list[*]} " =~ ' syslinux ' ]]; then
-        (( validation_error=validation_error+1 ))
-        _msg_error "Validating '${bootmode}': The 'syslinux' package is missing from the package list!" 0
-    fi
-
-    # Check if syslinux configuration files exist
-    if [[ ! -d "${profile}/syslinux" ]]; then
-        (( validation_error=validation_error+1 ))
-        _msg_error "Validating '${bootmode}': The '${profile}/syslinux' directory is missing!" 0
-    else
-        local cfgfile
-        for cfgfile in "${profile}/syslinux/"*'.cfg'; do
-            if [[ -e "${cfgfile}" ]]; then
-                break
-            else
-                (( validation_error=validation_error+1 ))
-                _msg_error "Validating '${bootmode}': No configuration file found in '${profile}/syslinux/'!" 0
-            fi
-        done
-    fi
-
-    # Check for optional packages
-    # shellcheck disable=SC2076
-    if [[ ! " ${pkg_list[*]} " =~ ' memtest86+ ' ]]; then
-        _msg_info "Validating '${bootmode}': 'memtest86+' is not in the package list. Memmory testing will not be available from syslinux."
-    fi
-}
-
-_validate_requirements_bootmode_bios.syslinux.eltorito() {
-    # bios.syslinux.eltorito has the exact same requirements as bios.syslinux.mbr
-    _validate_requirements_bootmode_bios.syslinux.mbr
-}
-
-_validate_requirements_bootmode_bios.syslinux.mbr() {
-    _msg_warning "The '${bootmode}' boot mode is deprecated. Use 'bios.syslinux' instead."
-    _remove_deprecated_boot_mode
-    # shellcheck disable=SC2076
-    if [[ ! " ${bootmodes[*]} " =~ ' bios.syslinux ' ]]; then
-        bootmodes+=('bios.syslinux')
-        _validate_requirements_bootmode_bios.syslinux
-    fi
-}
-
-_validate_common_requirements_bootmode_uefi() {
-    # Check if the architecture supports UEFI
-    if [[ ! -v uefi_arch["$arch"] ]]; then
-        (( validation_error=validation_error+1 ))
-        _msg_error "Validating '${bootmode}': UEFI boot modes are not supported on the '${arch}' architecture!" 0
-    fi
-
-    # Check if mkfs.fat is available
-    if ! command -v mkfs.fat &>/dev/null; then
-        (( validation_error=validation_error+1 ))
-        _msg_error "Validating '${bootmode}': mkfs.fat is not available on this host. Install 'dosfstools'!" 0
-    fi
-
-    # Check if mmd and mcopy are available
-    if ! { command -v mmd &>/dev/null && command -v mcopy &>/dev/null; }; then
-        (( validation_error=validation_error+1 ))
-        _msg_error "Validating '${bootmode}': mmd and/or mcopy are not available on this host. Install 'mtools'!" 0
-    fi
-
-    # Check for optional packages
-    # shellcheck disable=SC2076
-    if [[ ! " ${pkg_list[*]} " =~ ' edk2-shell ' ]]; then
-        _msg_info "'edk2-shell' is not in the package list. The ISO will not contain a bootable UEFI shell."
-    fi
-    # shellcheck disable=SC2076
-    if [[ "$arch" == 'x86_64'  && ! " ${pkg_list[*]} " =~ ' memtest86+-efi ' ]]; then
-        _msg_info "Validating '${bootmode}': 'memtest86+-efi' is not in the package list. Memory testing will not be available from the UEFI boot loader."
-    fi
-}
-
-_validate_requirements_bootmode_uefi.systemd-boot() {
-    _validate_common_requirements_bootmode_uefi
-
-    # shellcheck disable=SC2076
-    if [[ " ${bootmodes[*]} " =~ ' uefi.grub ' ]]; then
-        _msg_error "Validating '${bootmode}': cannot be used with the 'uefi.grub' bootmode!" 0
-    fi
-
-    # Check if systemd-boot configuration files exist
-    if [[ ! -d "${profile}/efiboot/loader/entries" ]]; then
-        (( validation_error=validation_error+1 ))
-        _msg_error "Validating '${bootmode}': The '${profile}/efiboot/loader/entries' directory is missing!" 0
-    else
-        if [[ ! -e "${profile}/efiboot/loader/loader.conf" ]]; then
-            (( validation_error=validation_error+1 ))
-            _msg_error "Validating '${bootmode}': File '${profile}/efiboot/loader/loader.conf' not found!" 0
-        fi
-        local conffile
-        for conffile in "${profile}/efiboot/loader/entries/"*'.conf'; do
-            if [[ -e "${conffile}" ]]; then
-                break
-            else
-                (( validation_error=validation_error+1 ))
-                _msg_error "Validating '${bootmode}': No configuration file found in '${profile}/efiboot/loader/entries/'!" 0
-            fi
-        done
-    fi
-}
-
-_validate_requirements_bootmode_uefi-x64.systemd-boot.esp() {
-    _msg_warning "The '${bootmode}' boot mode is deprecated. Use 'uefi.systemd-boot' instead."
-    _remove_deprecated_boot_mode
-    # shellcheck disable=SC2076
-    if [[ ! " ${bootmodes[*]} " =~ ' uefi.systemd-boot ' ]]; then
-        bootmodes+=('uefi.systemd-boot')
-        _validate_requirements_bootmode_uefi.systemd-boot
-    fi
-}
-
-_validate_requirements_bootmode_uefi-x64.systemd-boot.eltorito() {
-    # uefi-x64.systemd-boot.eltorito has the exact same requirements as uefi-x64.systemd-boot.esp
-    _validate_requirements_bootmode_uefi-x64.systemd-boot.esp
-}
-_validate_requirements_bootmode_uefi-ia32.systemd-boot.esp() {
-    # uefi-ia32.systemd-boot.esp has the exact same requirements as uefi-x64.systemd-boot.esp
-    _validate_requirements_bootmode_uefi-x64.systemd-boot.esp
-}
-_validate_requirements_bootmode_uefi-ia32.systemd-boot.eltorito() {
-    # uefi-ia32.systemd-boot.eltorito has the exact same requirements as uefi-x64.systemd-boot.esp
-    _validate_requirements_bootmode_uefi-x64.systemd-boot.esp
-}
-
-_validate_requirements_bootmode_uefi.grub() {
-    _validate_common_requirements_bootmode_uefi
-
-    # shellcheck disable=SC2076
-    if [[ " ${bootmodes[*]} " =~ ' uefi.systemd-boot ' ]]; then
-        _msg_error "Validating '${bootmode}': cannot be used with the 'uefi.systemd-boot' bootmode!" 0
-    fi
-
-    # Check if GRUB is available
-    if ! command -v grub-mkstandalone &>/dev/null; then
-        (( validation_error=validation_error+1 ))
-        _msg_error "Validating '${bootmode}': grub-install is not available on this host. Install 'grub'!" 0
-    fi
-
-    # Check if GRUB configuration files exist
-    if [[ ! -d "${profile}/grub" ]]; then
-        (( validation_error=validation_error+1 ))
-        _msg_error "Validating '${bootmode}': The '${profile}/grub' directory is missing!" 0
-    else
-        if [[ ! -e "${profile}/grub/grub.cfg" ]]; then
-            (( validation_error=validation_error+1 ))
-            _msg_error "Validating '${bootmode}': File '${profile}/grub/grub.cfg' not found!" 0
-        fi
-        local conffile
-        for conffile in "${profile}/grub/"*'.cfg'; do
-            if [[ -e "${conffile}" ]]; then
-                break
-            else
-                (( validation_error=validation_error+1 ))
-                _msg_error "Validating '${bootmode}': No configuration file found in '${profile}/grub/'!" 0
-            fi
-        done
-    fi
-}
-
-_validate_requirements_bootmode_uefi-ia32.grub.esp() {
-    # uefi-ia32.grub.esp has the exact same requirements as uefi-x64.grub.esp
-    _validate_requirements_bootmode_uefi-x64.grub.esp
-}
-_validate_requirements_bootmode_uefi-ia32.grub.eltorito() {
-    # uefi-ia32.grub.eltorito has the exact same requirements as uefi-x64.grub.esp
-    _validate_requirements_bootmode_uefi-x64.grub.esp
-}
-_validate_requirements_bootmode_uefi-x64.grub.esp() {
-    _msg_warning "The '${bootmode}' boot mode is deprecated. Use 'uefi.grub' instead."
-    _remove_deprecated_boot_mode
-    # shellcheck disable=SC2076
-    if [[ ! " ${bootmodes[*]} " =~ ' uefi.grub ' ]]; then
-        bootmodes+=('uefi.grub')
-        _validate_requirements_bootmode_uefi.grub
-    fi
-}
-_validate_requirements_bootmode_uefi-x64.grub.eltorito() {
-    # uefi-x64.grub.eltorito has the exact same requirements as uefi-x64.grub.esp
-    _validate_requirements_bootmode_uefi-x64.grub.esp
-}
-
 _validate_requirements_bootmode_openpower.grub() {
-    echo "dummy _validate_requirements_bootmode_openpower.grub"
+    if [[ ! -e "${profile}/grub/grub.cfg" ]]; then
+        (( validation_error=validation_error+1 ))
+        _msg_error "Validating '${bootmode}': File '${profile}/grub/grub.cfg' not found!" 0
+    fi
+    # grub-mkimage builds the Open Firmware image (IBM SMS/CHRP via ppc/bootinfo.txt, PowerMac via BootX).
+    # Petitboot on OpenPOWER only needs /boot/grub/grub.cfg and the kernels, which this boot mode installs.
+    if ! command -v grub-mkimage &>/dev/null; then
+        (( validation_error=validation_error+1 ))
+        _msg_error "Validating '${bootmode}': grub-mkimage is not available on this host. Install 'grub'!" 0
+    fi
+    if ! command -v xz &>/dev/null; then
+        (( validation_error=validation_error+1 ))
+        _msg_error "Validating '${bootmode}': xz is not available on this host. Install 'xz'!" 0
+    fi
+    _validate_requirements_xorriso
+    local _file
+    for _file in moddep.lst partmap.lst iso9660.mod part_apple.mod xzio.mod gcry_crc.mod; do
+        if [[ ! -e "${grub_ieee1275_dir}/${_file}" ]]; then
+            (( validation_error=validation_error+1 ))
+            _msg_error "Validating '${bootmode}': GRUB's powerpc-ieee1275 file '${grub_ieee1275_dir}/${_file}' is missing on this host!" 0
+        fi
+    done
+    if ! command -v grub-render-label &>/dev/null; then
+        _msg_warning "Validating '${bootmode}': grub-render-label is not available on this host. The ISO will have no HFS+ volume label image."
+    fi
+    _validate_bootinfo_txt
+    _validate_ofboot_b
 }
 
-_validate_requirements_bootmode_ps3_xenon.kboot() {
-    echo "dummy _validate_requirements_bootmode_ps3_xenon.kboot"
+# The profile file that becomes the PowerMac BootX
+_bootx_source() {
+    if [[ -e "${profile}/ofboot.b" ]]; then
+        printf '%s\n' "${profile}/ofboot.b"
+    else
+        printf '%s\n' "${profile}/bootinfo.txt"
+    fi
 }
+
+# The optional ofboot.b is the PowerMac BootX, in Apple's format (uppercase tags, a Forth <BOOT-SCRIPT> that may
+# span lines). Only Apple firmware reads it, but it must boot the same GRUB with the same ',' after '&device;:'
+# so GRUB gets a boot path it can parse (see _validate_bootinfo_txt), and must not start anything else.
+_validate_ofboot_b() {
+    local _script _boot_lines
+    [[ -e "${profile}/ofboot.b" ]] || return 0
+    _script="$(sed -n '/<BOOT-SCRIPT>/,/<\/BOOT-SCRIPT>/p' "${profile}/ofboot.b")"
+    _boot_lines="$(grep -E '(^|[[:space:]"])boot[[:space:]]' <<<"${_script}" || :)"
+    if [[ -z "${_script}" ]] || [[ "$(wc -l <<<"${_boot_lines}")" -ne 1 ]] \
+        || [[ ! "${_boot_lines}" =~ ^[[:space:]]*boot\ \&device\;:[0-9]*,\\boot\\grub\\powerpc\.elf[[:space:]]*$ ]]; then
+        (( validation_error=validation_error+1 ))
+        _msg_error "Validating '${bootmode}': '${profile}/ofboot.b' must have a <BOOT-SCRIPT> whose only boot command is 'boot &device;:,\\boot\\grub\\powerpc.elf', so PowerMacs boot GRUB." 0
+    fi
+}
+
+# The profile's bootinfo.txt is the CHRP boot script for IBM SMS, and for PowerMacs too if there is no ofboot.b.
+# It must boot GRUB, and must do so in a form that every firmware parses:
+#  - SLOF/SMS only matches the lowercase '<boot-script>' and '</boot-script>' tags, and takes everything between
+#    '&device;:' and '</boot-script>' as the path, so the script must be on one line without other entities.
+#  - The path is passed on as the boot path, and GRUB takes everything between ':' and the first ',' as the
+#    partition. Without ',' (as in GRUB's own IBM bootinfo.txt) GRUB on SLOF finds no root device and stops at
+#    'grub rescue>'. An empty partition (',') means the whole disk; '1,' is also accepted.
+_validate_bootinfo_txt() {
+    local _script
+    if [[ ! -e "${profile}/bootinfo.txt" ]]; then
+        (( validation_error=validation_error+1 ))
+        _msg_error "Validating '${bootmode}': File '${profile}/bootinfo.txt' not found! It is the boot script for IBM SMS and PowerMac firmware." 0
+        return 0
+    fi
+    _script="$(sed -n 's|.*<boot-script>\(.*\)</boot-script>.*|\1|p' "${profile}/bootinfo.txt")"
+    if [[ ! "${_script}" =~ ^[[:space:]]*boot\ \&device\;:[0-9]*,\\boot\\grub\\powerpc\.elf[[:space:]]*$ ]]; then
+        (( validation_error=validation_error+1 ))
+        _msg_error "Validating '${bootmode}': '${profile}/bootinfo.txt' must contain '<boot-script>boot &device;:,\\boot\\grub\\powerpc.elf</boot-script>' on one line, in lowercase, so it boots GRUB on IBM SMS and PowerMac firmware." 0
+    fi
+}
+
+# Both PowerPC boot modes need xorriso for the HFS+ hybrid; only report a missing xorriso once.
+_validate_requirements_xorriso() {
+    if [[ ! -v _xorriso_validated ]] && ! command -v xorriso &>/dev/null; then
+        (( validation_error=validation_error+1 ))
+        _msg_error "Validating build mode 'iso': xorriso is not available on this host. Install 'libisoburn'!" 0
+    fi
+    _xorriso_validated=1
+}
+
+_validate_requirements_bootmode_pmac.yaboot() {
+    _validate_requirements_xorriso
+    local _file
+    for _file in yaboot yaboot.conf; do
+        if [[ ! -e "${profile}/yaboot/boot/${_file}" ]]; then
+            (( validation_error=validation_error+1 ))
+            _msg_error "Validating '${bootmode}': Boot file '${_file}' not found in '${profile}/yaboot/boot'!" 0
+        fi
+    done
+}
+
 
 # Remove deprecated boot mode from the bootmodes array
 _remove_deprecated_boot_mode() {
@@ -1171,18 +700,6 @@ _prepare_airootfs_image() {
     fi
 }
 
-# export build artifacts for netboot
-_export_netboot_artifacts() {
-    _msg_info "Exporting netboot artifacts..."
-    install -d -m 0755 "${out_dir}"
-    cp -a -- "${isofs_dir}/${install_dir}/" "${out_dir}/"
-
-    # Remove grubenv since it serves no purpose in netboot artifacts
-    rm -f -- "${out_dir}/${install_dir}/grubenv"
-
-    _msg_info "Done!"
-    du -hs -- "${out_dir}/${install_dir}"
-}
 
 _cms_sign_artifact() {
     local artifact="${1}"
@@ -1207,32 +724,6 @@ _cms_sign_artifact() {
 
     openssl cms "${openssl_flags[@]}"
 
-    _msg_info "Done!"
-}
-
-# sign build artifacts for netboot
-_sign_netboot_artifacts() {
-    local _file _dir
-    local _files_to_sign=()
-    _msg_info "Signing netboot artifacts..."
-    _dir="${isofs_dir}/${install_dir}/boot/"
-    for _file in "${ucodes[@]}"; do
-        if [[ -e "${_dir}${_file}" ]]; then
-            _files_to_sign+=("${_dir}${_file}")
-        fi
-    done
-    for _file in "${_files_to_sign[@]}" "${_dir}${arch}/vmlinuz-"!(*.sig) "${_dir}${arch}/initramfs-"*.img; do
-        rm -f -- "${_file}".ipxe.sig
-        openssl cms \
-            -sign \
-            -binary \
-            -noattr \
-            -in "${_file}" \
-            -signer "${cert_list[0]}" \
-            -inkey "${cert_list[1]}" \
-            -outform DER \
-            -out "${_file}".ipxe.sig
-    done
     _msg_info "Done!"
 }
 
@@ -1323,9 +814,9 @@ _validate_requirements_buildmode_bootstrap() {
     fi
 }
 
-_validate_common_requirements_buildmode_iso_netboot() {
-    local bootmode
-    local pkg_list_from_file=()
+# Read the package list and check the root file system image type and signing certificates
+_validate_common_requirements_buildmode_iso() {
+    local pkg_list_from_file=() _cert
 
     # Check if the package list file exists and read packages from it
     if [[ -e "${packages}" ]]; then
@@ -1348,15 +839,15 @@ _validate_common_requirements_buildmode_iso_netboot() {
                 _msg_error "File '${_cert}' does not exist." 0
             fi
         done
-        # Check if there are at least three certificate files to sign netboot and rootfs.
+        # Check if there are at least two certificate files to sign the rootfs.
         if (( ${#cert_list[@]} < 2 )); then
             (( validation_error=validation_error+1 ))
-            _msg_error "Two certificates are required for codesigning netboot artifacts, but '${cert_list[*]}' is provided." 0
+            _msg_error "Two certificates are required for codesigning, but '${cert_list[*]}' is provided." 0
         fi
 
         if ! command -v openssl &>/dev/null; then
             (( validation_error=validation_error+1 ))
-            _msg_error "Validating build mode '${_buildmode}': openssl is not available on this host. Install 'openssl'!" 0
+            _msg_error "Validating build mode 'iso': openssl is not available on this host. Install 'openssl'!" 0
         fi
     fi
 
@@ -1374,7 +865,7 @@ _validate_common_requirements_buildmode_iso_netboot() {
 }
 
 _validate_requirements_buildmode_iso() {
-    _validate_common_requirements_buildmode_iso_netboot
+    _validate_common_requirements_buildmode_iso
     _validate_common_requirements_buildmode_all
     # Check if the specified bootmodes are supported
     if (( ${#bootmodes[@]} < 1 )); then
@@ -1400,79 +891,6 @@ _validate_requirements_buildmode_iso() {
     fi
 }
 
-_validate_requirements_buildmode_netboot() {
-    _validate_common_requirements_buildmode_iso_netboot
-    _validate_common_requirements_buildmode_all
-}
-
-# SYSLINUX MBR (isohybrid) and El Torito
-_add_xorrisofs_options_bios.syslinux() {
-    xorrisofs_options+=(
-        # El Torito boot image for x86 BIOS
-        '-eltorito-boot' 'boot/syslinux/isolinux.bin'
-        # El Torito boot catalog file
-        '-eltorito-catalog' 'boot/syslinux/boot.cat'
-        # Required options to boot with ISOLINUX
-        '-no-emul-boot' '-boot-load-size' '4' '-boot-info-table'
-        # SYSLINUX MBR bootstrap code; does not work without "-eltorito-boot syslinux/isolinux.bin"
-        '-isohybrid-mbr' "${isofs_dir}/boot/syslinux/isohdpfx.bin"
-        # When GPT is used, create an additional partition in the MBR (besides 0xEE) for sectors 0–1 (MBR
-        # bootstrap code area) and mark it as bootable
-        # May allow booting on some systems
-        # https://wiki.archlinux.org/title/Partitioning#Tricking_old_BIOS_into_booting_from_GPT
-        '--mbr-force-bootable'
-        # Move the first partition away from the start of the ISO to match the expectations of partition editors
-        # May allow booting on some systems
-        # https://dev.lovelyhq.com/libburnia/libisoburn/src/branch/master/doc/partition_offset.wiki
-        '-partition_offset' '16'
-    )
-}
-
-# UEFI boot loader in an attached EFI system partition and El Torito
-_add_common_xorrisofs_options_uefi() {
-    # Move the first partition away from the start of the ISO, otherwise the GPT will not be valid and ISO 9660
-    # partition will not be mountable
-    # shellcheck disable=SC2076
-    [[ " ${xorrisofs_options[*]} " =~ ' -partition_offset ' ]] || xorrisofs_options+=('-partition_offset' '16')
-    # Attach efiboot.img as a second partition and set its partition type to "EFI system partition"
-    xorrisofs_options+=('-append_partition' '2' 'C12A7328-F81F-11D2-BA4B-00A0C93EC93B' "${efibootimg}")
-    # Ensure GPT is used as some systems do not support UEFI booting without it
-    # shellcheck disable=SC2076
-    if [[ ! " ${bootmodes[*]} " =~ ' bios.syslinux ' ]]; then
-        # Use valid GPT if BIOS booting support will not be required
-        xorrisofs_options+=('-appended_part_as_gpt')
-    else
-        # A valid GPT prevents BIOS booting on some systems, use an invalid GPT instead.
-        # If '-isohybrid-gpt-basdat' is specified before '-e', then the appended EFI system partition will have the
-        # EFI system partition type ID/GUID in both MBR and GPT. If '-isohybrid-gpt-basdat' is specified after '-e',
-        # the appended EFI system partition will have the Microsoft basic data type GUID in GPT.
-        xorrisofs_options+=('-isohybrid-gpt-basdat')
-    fi
-    # systemd-boot in an attached EFI system partition via El Torito
-    xorrisofs_options+=(
-        # Start a new El Torito boot entry for UEFI
-        '-eltorito-alt-boot'
-        # Set the second partition as the El Torito UEFI boot image
-        '-e' '--interval:appended_partition_2:all::'
-        # Boot image is not emulating floppy or hard disk; required for all known boot loaders
-        '-no-emul-boot'
-    )
-
-    # Specify where to save the El Torito boot catalog file in case it is not already set by bios.syslinux
-    # shellcheck disable=SC2076
-    [[ " ${bootmodes[*]} " =~ ' bios.' ]] || xorrisofs_options+=('-eltorito-catalog' 'EFI/boot.cat')
-}
-
-# systemd-boot in an attached EFI system partition and El Torito
-_add_xorrisofs_options_uefi.systemd-boot() {
-    _add_common_xorrisofs_options_uefi
-}
-
-# GRUB in an attached EFI system partition and El Torito
-_add_xorrisofs_options_uefi.grub() {
-    _add_common_xorrisofs_options_uefi
-}
-
 # Build bootstrap image
 _build_bootstrap_image() {
     # Set default tarball compression to uncompressed
@@ -1491,6 +909,42 @@ _build_bootstrap_image() {
     _msg_info "Done!"
     du -h -- "${out_dir}/${image_name}"
     cd -- "${OLDPWD}"
+}
+
+# Warn when the ISO lacks files that OpenPOWER petitboot, IBM SMS (CHRP) or PowerMac Open Firmware needs
+_check_ppc_boot_files() {
+    local iso="$1" _path
+    local -A _needed_by=()
+    if [[ "${bootmodes[*]}" == *openpower.grub* ]]; then
+        _needed_by["/boot/grub/grub.cfg"]="OpenPOWER (petitboot)"
+        _needed_by["/ppc/bootinfo.txt"]="IBM POWER (SMS)"
+        _needed_by["/boot/grub/powerpc.elf"]="IBM POWER (SMS) and PowerMac (Open Firmware)"
+        _needed_by["/System/Library/CoreServices/BootX"]="PowerMac (Open Firmware)"
+    fi
+    if [[ "${bootmodes[*]}" == *pmac.yaboot* ]]; then
+        _needed_by["/boot/yaboot"]="PowerMac (yaboot)"
+    fi
+    for _path in "${!_needed_by[@]}"; do
+        if [[ -z "$(xorriso -no_rc -indev "${iso}" -find "${_path}" -name '*' 2>/dev/null)" ]]; then
+            _msg_warning "'${_path}' is missing from the ISO: ${_path##*/} is needed to boot on ${_needed_by[${_path}]}."
+        fi
+    done
+
+    # The firmware entry points must be the profile's boot scripts, unchanged.
+    if [[ "${bootmodes[*]}" == *openpower.grub* ]]; then
+        local _extracted="${work_dir}/bootscript.from-iso" _source
+        for _path in /ppc/bootinfo.txt /System/Library/CoreServices/BootX; do
+            _source="${profile}/bootinfo.txt"
+            [[ "${_path}" != */BootX ]] || _source="$(_bootx_source)"
+            rm -f -- "${_extracted}"
+            xorriso -no_rc -osirrox on -indev "${iso}" -extract "${_path}" "${_extracted}" &>/dev/null || :
+            if ! cmp -s -- "${_source}" "${_extracted}"; then
+                rm -f -- "${_extracted}"
+                _msg_error "${_path} in the ISO differs from '${_source}', so firmware would not boot GRUB as intended." 1
+            fi
+        done
+        rm -f -- "${_extracted}"
+    fi
 }
 
 # Build ISO
@@ -1531,24 +985,22 @@ _build_iso_image() {
 
     rm -f -- "${out_dir}/${image_name}"
     _msg_info "Creating ISO image..."
-    if [ ! "${arch}" = "ppc64le" -a ! "${arch}" = "ppc" -a ! "${arch}" = "ppc64" ]; then
+    # The ISO 9660 naming and system area match what grub-mkrescue produced, as Open Firmware
+    # implementations were tested against that layout.
     xorriso "${xorriso_options[@]}" -as mkisofs \
-            -iso-level 3 \
-            -full-iso9660-filenames \
-            -joliet \
-            -joliet-long \
             -rational-rock \
             -volid "${iso_label}" \
             -appid "${iso_application}" \
             -publisher "${iso_publisher}" \
             -preparer "prepared by ${app_name}" \
+            --modification-date="${iso_uuid//-/}" \
+            --protective-msdos-label \
             "${xorrisofs_options[@]}" \
             -output "${out_dir}/${image_name}" \
-            "${isofs_dir}/"
-    else
-      rm -fv ${isofs_dir}/arch/boot/*/initramfs-*fallback*
-      grub-mkrescue -o "${out_dir}/${image_name}" --compress=xz --volid ${iso_label} "${isofs_dir}/"
-    fi
+            "${isofs_dir}/" \
+            --sort-weight 0 / \
+            --sort-weight 1 /boot
+    _check_ppc_boot_files "${out_dir}/${image_name}"
     _msg_info "Done!"
     du -h -- "${out_dir}/${image_name}"
 }
@@ -1580,7 +1032,11 @@ _read_profile() {
         if [[ -z "$bootstrap_packages" && ! -e "${profile}/bootstrap_packages.${arch}" && -e "${profile}/bootstrap_packages" ]]; then
             bootstrap_packages="${profile}/bootstrap_packages"
         fi
-        bootstrap_packages="$(realpath -- "${bootstrap_packages:-${profile}/bootstrap_packages.${arch}}")"
+        # Only the bootstrap buildmode needs this file, and it validates its existence later.
+        bootstrap_packages="${bootstrap_packages:-${profile}/bootstrap_packages.${arch}}"
+        if [[ -e "${bootstrap_packages}" ]]; then
+            bootstrap_packages="$(realpath -- "${bootstrap_packages}")"
+        fi
         pacman_conf="$(realpath -- "${pacman_conf}")"
 
         cd -- "${OLDPWD}"
@@ -1705,7 +1161,7 @@ _make_version() {
 
     _msg_info "Creating version files..."
 
-    if [[ "${buildmode}" == @("iso"|"netboot") ]]; then
+    if [[ "${buildmode}" == "iso" ]]; then
         # Write version file to system installation dir
         rm -f -- "${pacstrap_dir}/version"
         printf '%s\n' "${iso_version}" >"${pacstrap_dir}/version"
@@ -1759,7 +1215,7 @@ _make_pkglist() {
         "bootstrap")
             pacman -Q --sysroot "${pacstrap_dir}" >"${bootstrap_parent}/pkglist.${arch}.txt"
             ;;
-        "iso"|"netboot")
+        "iso")
             install -d -m 0755 -- "${isofs_dir}/${install_dir}"
             pacman -Q --sysroot "${pacstrap_dir}" >"${isofs_dir}/${install_dir}/pkglist.${arch}.txt"
             ;;
@@ -1777,7 +1233,7 @@ _make_work_dir() {
     fi
 }
 
-# build the base for an ISO and/or a netboot target
+# build the base for an ISO target
 _build_iso_base() {
     local run_once_mode="base"
     local buildmode_packages="${packages}"
@@ -1800,15 +1256,10 @@ _build_iso_base() {
     _run_once _make_version
     _run_once _make_customize_airootfs
     _run_once _make_pkglist
-    if [[ "$arch" == @('x86_64'|'i686') ]]; then
-        _run_once _check_if_initramfs_has_ucode
-    fi
     # Copy the kernel and initramfs to ISO 9660 for boot loaders that can read the ISO 9660 file system and also for
     # UEFI-bootable installation medium creation via file system transposition.
     _run_once _make_boot_on_iso9660
-    if [[ "${buildmode}" != 'netboot' ]]; then
-        _make_bootmodes
-    fi
+    _make_bootmodes
     _run_once _cleanup_pacstrap_dir
     _run_once _prepare_airootfs_image
 }
@@ -1847,29 +1298,10 @@ _build_buildmode_bootstrap() {
     _run_once _build_bootstrap_image
 }
 
-# Build the netboot buildmode
-_build_buildmode_netboot() {
-    local run_once_mode="${buildmode}"
-
-    _build_iso_base
-
-    if [[ -e "${isofs_dir}/${install_dir}/${arch}/airootfs.sfs" ]]; then
-        airootfs_image_filename="${isofs_dir}/${install_dir}/${arch}/airootfs.sfs"
-    elif [[ -e "${isofs_dir}/${install_dir}/${arch}/airootfs.erofs" ]]; then
-        airootfs_image_filename="${isofs_dir}/${install_dir}/${arch}/airootfs.erofs"
-    fi
-
-    if [[ -v cert_list ]]; then
-        _run_once _sign_netboot_artifacts
-    fi
-    _run_once _export_netboot_artifacts
-}
-
 # Build the ISO buildmode
 _build_buildmode_iso() {
     local image_name="${iso_name}-${iso_version}-${arch}.iso"
     local run_once_mode="${buildmode}"
-    efibootimg="${work_dir}/efiboot.img"
     _build_iso_base
     _run_once _build_iso_image
 }

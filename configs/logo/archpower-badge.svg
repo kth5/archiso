@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 52 52" preserveAspectRatio="xMidYMid meet">
+  <title>ArchPOWER</title>
+  <!-- Resolution-independent ArchPOWER badge (52-unit grid, no fixed size). It is rasterized at 52x52 for the Open Firmware
+       boot picker by scripts/mkbadge.py ("make badge"); keep shapes on whole grid units so that size stays crisp. -->
+  <polygon points="26,1 45,37 38,37 26,14 14,37 7,37" fill="#1793d1"/>
+  <rect x="18" y="29" width="16" height="4" fill="#0a4f7a"/>
+  <g fill="#1793d1">
+    <rect x="2" y="41" width="2" height="10"/>
+    <rect x="2" y="41" width="8" height="2"/>
+    <rect x="2" y="45" width="8" height="2"/>
+    <rect x="8" y="41" width="2" height="6"/>
+    <rect x="12" y="41" width="2" height="10"/>
+    <rect x="18" y="41" width="2" height="10"/>
+    <rect x="12" y="41" width="8" height="2"/>
+    <rect x="12" y="49" width="8" height="2"/>
+    <rect x="22" y="41" width="2" height="10"/>
+    <rect x="28" y="41" width="2" height="10"/>
+    <rect x="25" y="44" width="2" height="5"/>
+    <rect x="22" y="49" width="8" height="2"/>
+    <rect x="32" y="41" width="2" height="10"/>
+    <rect x="32" y="41" width="8" height="2"/>
+    <rect x="32" y="45" width="7" height="2"/>
+    <rect x="32" y="49" width="8" height="2"/>
+    <rect x="42" y="41" width="2" height="10"/>
+    <rect x="42" y="41" width="8" height="2"/>
+    <rect x="42" y="45" width="8" height="2"/>
+    <rect x="48" y="41" width="2" height="6"/>
+    <rect x="45" y="47" width="2" height="2"/>
+    <rect x="48" y="49" width="2" height="2"/>
+  </g>
+</svg>
